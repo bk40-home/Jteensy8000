@@ -6,3 +6,7 @@
 /build
 /build
 /build
+
+# Git tidy (Kris 2 Dec 2026): build output and caches stay out of git
+__pycache__/
+*.pyc

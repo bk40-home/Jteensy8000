@@ -1,0 +1,36 @@
+# Line endings (Kris 2 Dec 2026, git tidy): the repository keeps LF; a Windows checkout gets CRLF, the project's
+# standard. A file edited with either ending shows no change for that alone.
+* text=auto eol=crlf
+
+# Unix tools read these: always LF
+*.sh       text eol=lf
+Makefile   text eol=lf
+*.mk       text eol=lf
+
+# Binary: never converted
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.ico  binary
+*.ttf  binary
+*.otf  binary
+*.woff binary
+*.woff2 binary
+*.zip  binary
+*.tgz  binary
+*.gz   binary
+*.wav  binary
+*.raw  binary
+*.syx  binary
+*.mid  binary
+*.bin  binary
+*.hex  binary
+*.elf  binary
+*.exe  binary
+*.dll  binary
+*.o    binary
+*.a    binary
+*.pdf  binary
+*.asd  binary
+*.wasm binary
