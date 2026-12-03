@@ -1,0 +1,26 @@
+{
+    // Host test suite (doctest) - Terminal > Run Task, or Ctrl+Shift+P
+    // "Tasks: Run Test Task" for the default one.  tools\run-tests.ps1 finds
+    // WinLibs GCC and a Unix shell by itself (see its header).
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "JT: host tests (all)",
+            "type": "shell",
+            "command": "powershell",
+            "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}\\tools\\run-tests.ps1"],
+            "options": { "cwd": "${workspaceFolder}" },
+            "group": { "kind": "test", "isDefault": true },
+            "problemMatcher": ["$gcc"]
+        },
+        {
+            "label": "JT: host tests (patch store only)",
+            "type": "shell",
+            "command": "powershell",
+            "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}\\tools\\run-tests.ps1", "-Filter", "*patch_store*"],
+            "options": { "cwd": "${workspaceFolder}" },
+            "group": "test",
+            "problemMatcher": ["$gcc"]
+        }
+    ]
+}

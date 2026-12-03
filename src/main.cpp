@@ -55,7 +55,10 @@
 #include "core/MidiParamTransport.h"
 #include "core/PerfRouter.h"
 #include "core/ParamBroadcast.h"
+#include "core/PatchBank.h"            // the 64 performances (patch store, Phase 2)
+#include "gen/FactoryBank.h"           // their factory programs (R7a)
 #include "platform/ExternalClock.h"
+#include "platform/SlotMediaLfs.h"     // the slots on the Teensy's own flash
 #include "platform/AudioSynthBlockF32.h"
 #include "platform/BoardConfig.h"
 // JT_USBHOST_AUDIO is defined in platform/UsbHostPort.h, which also decides
@@ -83,6 +86,10 @@ extern "C" uint8_t external_psram_size;
 
 struct JTSerialMidiSettings : public midi::DefaultSettings {
     static const long BaudRate = JT::Board::kSerial1MidiBaud;
+    // Patch store (Phase 2): the longest transfer message is a whole JP patch,
+    // 260 bytes (JtXfer::kMsgMax); the library default of 128 would truncate
+    // it.  Costs 300 bytes of RAM for the receive buffer.
+    static const unsigned SysExMaxSize = 300;
 };
 MIDI_CREATE_CUSTOM_INSTANCE(HardwareSerial, Serial1, midi1, JTSerialMidiSettings);
 
@@ -184,9 +191,15 @@ static JT::PsramArena          gArena;
 // arena expects, the small tenant survives and only the 3.38 MB one fails.
 // Real hardware is 8 or 16 MB and cannot hit this, but the ordering costs
 // nothing and makes the degradation sensible rather than arbitrary.
+// Patch store (Phase 2): slot records waiting for flash, one per slot
+// (SlotStore::kMaxRecord bytes each, 264 KB for 64), carved as floats.
+static constexpr size_t        kSlotPoolFloats =
+    (JT::SlotStore::kSlots * JT::SlotStore::kMaxRecord + sizeof(float) - 1u) / sizeof(float);
+
 struct PsramPools {
     float* reverb = nullptr;
     float* fx     = nullptr;
+    float* slots  = nullptr;
 
     PsramPools()
     {
@@ -203,6 +216,7 @@ struct PsramPools {
 
         reverb = gArena.allocate(JT::SynthCore::kReverbPoolFloats, "reverb");
         fx     = gArena.allocate(JT::SynthCore::kFxPoolFloats,     "fx");
+        slots  = gArena.allocate(kSlotPoolFloats,                  "slots");
     }
 };
 static PsramPools              gPools;
@@ -219,6 +233,31 @@ static JT::MidiParamTransport  gTransportUsbHost(gStore, JT::Origin::MidiUsbHost
 static JT::MidiParamTransport  gTransportSerial (gStore, JT::Origin::MidiSerial,  &gSynth.core().router());
 
 static JT::ParamBroadcast      gBroadcast(gStore);
+
+// -----------------------------------------------------------------------------
+// Patch store (Phase 2, juce-ui/patch-store-proposal-2026-11-27.md): 64
+// performances on the Teensy's own flash, the master copy every editor reads.
+//   * SysEx in on the USB device and Serial1 ports -> gBank (M-vance's JP-8080
+//     transfer protocol + the JT area); replies go back to the port that asked.
+//   * Program Change 0..63 on layer A's or B's channel selects a slot.
+//   * Flash is written in loop() only while no voice sounds (gBank.tick).
+// The USB host port (keyboards) takes no SysEx or Program Change yet.
+// Placement: gBank (~28 KB) and gSlotMedia stay in ordinary RAM (DTCM, ~117 KB
+// free in the 5 Nov build).  DMAMEM is NOT zeroed at startup, and both hold
+// library state (LittleFS, ParameterStore) that is not written to assume that.
+// -----------------------------------------------------------------------------
+static constexpr const char*   kFirmwareVersion = "2.0.0";   // Device Inquiry reply
+// Fallback when there is no PSRAM: room for two records, so a STORE still works.
+static constexpr size_t        kSlotPoolFallbackRecords = 2u;
+DMAMEM static uint8_t          gSlotPoolFallback[kSlotPoolFallbackRecords * JT::SlotStore::kMaxRecord];
+static JT::SlotMediaLfs        gSlotMedia;
+static JT::PatchBank           gBank(gStore, gSlotMedia,
+                                  gPools.slots ? reinterpret_cast<uint8_t*>(gPools.slots)
+                                               : gSlotPoolFallback,
+                                  gPools.slots ? JT::SlotStore::kSlots
+                                               : kSlotPoolFallbackRecords,
+                                  JT::FactoryBank::kPrograms, JT::FactoryBank::kCount,
+                                  kFirmwareVersion);
 
 // External MIDI clock (Phase 9): measures 24-PPQN into a BPM and forwards
 // transport to the core.  micros() is injected so ExternalClock.h stays
@@ -510,6 +549,34 @@ static void onCCSerial (byte ch, byte cc, byte v) { onControlChangeFor(gTranspor
 #endif
 
 // -----------------------------------------------------------------------------
+// Patch store (Phase 2) — SysEx and Program Change, thin routing into gBank.
+// -----------------------------------------------------------------------------
+// The port whose request is being answered: replies (a dump, the Device
+// Inquiry) go back there.  One request at a time, as JtXfer queues them.
+static uint8_t gXferReplyPort = kPortUsbDev;
+
+static void onSysExFor(const uint8_t* data, unsigned size, uint8_t port)
+{
+    const uint32_t r = gBank.onSysEx(data, size, millis());
+    if (r & (JT::JtXfer::kReq | JT::JtXfer::kIdent)) gXferReplyPort = port;
+}
+static void onSysExUsbDev(uint8_t* data, unsigned int size) { onSysExFor(data, size, kPortUsbDev); }
+static void onSysExSerial(byte* data, unsigned size)        { onSysExFor(data, size, kPortSerial); }
+
+// A selected program releases held notes (the new one may route them to
+// another layer, and a note-off must not go astray) and is announced on the
+// other port, so its editor follows and reads the name.
+static void onProgramChangeFor(byte ch, byte program, uint8_t port)
+{
+    if (! gBank.onProgramChange(ch, program)) return;
+    gSynth.core().allNotesOff();
+    if (port != kPortUsbDev) usbMIDI.sendProgramChange(program, ch);
+    if (port != kPortSerial) midi1.sendProgramChange(program, ch);
+}
+static void onProgramChangeUsbDev(uint8_t ch, uint8_t program) { onProgramChangeFor(ch, program, kPortUsbDev); }
+static void onProgramChangeSerial(byte ch, byte program)       { onProgramChangeFor(ch, program, kPortSerial); }
+
+// -----------------------------------------------------------------------------
 // External MIDI clock — real-time byte handlers (Phase 9).
 //
 // The three libraries expose DIFFERENT real-time APIs, so the bindings differ:
@@ -703,6 +770,8 @@ void setup()
 #endif
     usbMIDI.setHandleControlChange(onCCUsbDev);
     usbMIDI.setHandlePitchChange(onPitchBend);
+    usbMIDI.setHandleSystemExclusive(onSysExUsbDev);        // patch store
+    usbMIDI.setHandleProgramChange(onProgramChangeUsbDev);  // patch select
     // External clock (Phase 9): no-arg real-time handlers.
     usbMIDI.setHandleClock(onClockPulse);
     usbMIDI.setHandleStart(onClockStart);
@@ -748,6 +817,8 @@ void setup()
 #endif
     midi1.setHandleControlChange(onCCSerial);
     midi1.setHandlePitchBend(onPitchBend);
+    midi1.setHandleSystemExclusive(onSysExSerial);          // patch store
+    midi1.setHandleProgramChange(onProgramChangeSerial);    // patch select
     // External clock (Phase 9): FortySevenEffects no-arg real-time handlers.
     midi1.setHandleClock(onClockPulse);
     midi1.setHandleStart(onClockStart);
@@ -786,6 +857,29 @@ void setup()
     Serial.print  ((int)JT::Params::kParamCount);
     Serial.print  (", schema v");
     Serial.println((int)JT::Params::kSchemaVersion);
+    // Patch store: mount the slot filesystem and read the 64 records.  The
+    // sound at power-up is unchanged (INIT, the table defaults): no program is
+    // selected until a Program Change or an editor asks.
+    {
+        const bool fsOk = gSlotMedia.begin();
+        gBank.begin();
+        unsigned stored = 0;
+        for (uint8_t s = 0; s < JT::SlotStore::kSlots; ++s)
+            if (gBank.slots().entry(s).used) ++stored;
+        Serial.print  ("[S3.6] patch slots: ");
+        Serial.print  (stored);
+        Serial.print  (" stored, flash fs ");
+        if (fsOk) {
+            Serial.print  ((unsigned long)(gSlotMedia.usedBytes() / 1024u));
+            Serial.print  ("/");
+            Serial.print  ((unsigned long)(gSlotMedia.totalBytes() / 1024u));
+            Serial.print  (" KB, pending pool ");
+            Serial.println(gPools.slots ? "PSRAM" : "fallback (2 records)");
+        } else {
+            Serial.println("NOT MOUNTED — stores will not survive a power cycle");
+        }
+    }
+
     Serial.println("[S3.4] audio graph up — send MIDI notes");
 }
 
@@ -891,6 +985,21 @@ void loop()
 
     // Mirror this pass's accepted changes out to the other ports (paced).
     gBroadcast.drain();
+
+    // Patch store: answer the port that asked, a few messages a pass so a
+    // 64-slot dump never holds the loop (Serial1: one 260-byte message is
+    // ~2.6 ms at 1 Mbaud), then flash housekeeping, only while silent.
+    {
+        static uint8_t xferOut[JT::JtXfer::kMsgMax];
+        const int budget = (gXferReplyPort == kPortSerial) ? 1 : 4;
+        for (int i = 0; i < budget; ++i) {
+            const size_t n = gBank.nextOut(xferOut, sizeof xferOut);
+            if (n == 0) break;
+            if (gXferReplyPort == kPortSerial) midi1.sendSysEx(n, xferOut, true);
+            else                               usbMIDI.sendSysEx(n, xferOut, true);
+        }
+        gBank.tick(millis(), gSynth.core().activeVoices() == 0);
+    }
 
     // USB-return monitor level (Region C): poll the store and push into the
     // return mixer's ch1 gain.  Control-plane cadence (~1 kHz here), never the

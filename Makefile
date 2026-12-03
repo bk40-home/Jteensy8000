@@ -62,6 +62,10 @@ CORE := src/core/dsp/Curves.cpp \
         src/core/PerfRouter.cpp \
         src/core/Patch.cpp \
         src/core/Performance.cpp \
+        src/core/JpMap.cpp \
+        src/core/SlotStore.cpp \
+        src/core/JtXfer.cpp \
+        src/core/PatchBank.cpp \
         src/core/MidiParamTransport.cpp \
         src/core/ParamBroadcast.cpp \
         src/core/FilterSection.cpp \
@@ -108,7 +112,9 @@ SRCS := $(CORE) \
         test/test_sequencer.cpp \
         test/test_arpeggiator.cpp \
         test/test_bend_wheel.cpp \
-        test/test_jp_env.cpp
+        test/test_jp_env.cpp \
+        test/test_patch_store.cpp \
+        test/test_patch_bank.cpp
 
 OBJS := $(SRCS:%.cpp=$(BUILD)/%.o)
 
