@@ -1,19 +1,23 @@
 // =============================================================================
 // test_jp_feedback.cpp — proofs for core/dsp/JpFeedbackOsc (wave "JFBK")
 // =============================================================================
-// Pins the JP-8000 FEEDBACK OSC recreation (2026-10-23, option 1):
-//   * zero feedback is EXACT: saw → 1-pole HPF, τ = 1.92 ms (independent
-//     reference), Harmonics inert there, and it matches the JE-8086 capture
-//     at C3 and C5;
-//   * block counts at anchor cells match the JE fresh-note grids at C3/C5;
-//   * locked cells hold their shape, drift cells slide (the JP behaviour);
-//   * output bounded and deterministic under parameter thrash;
+// A4 (2026-12-08): JFBK is the JP-8000's own feedback delay loop in the JP's
+// own integer arithmetic at 88.2 kHz (project docs osc-shapes/jfbk-A1-algorithm
+// and jfbk-A4-exact).  Pins:
+//   * the held-note behaviour the ear noticed: at C3, Harmonics 127 /
+//     Feedback 64 the JP keeps phasing; Harmonics 64 / Feedback 64 settles;
+//   * zero feedback matches the JE-8086 capture at C3 and C5 (the in-loop DC
+//     servo is the JP's "1.92 ms high-pass"); Harmonics nearly inert there;
+//   * with feedback the fundamental and the level change follow the JE
+//     (scene 20 re-capture, the F3a cells);
+//   * no storage renders silence; parameter/FM thrash stays finite, bounded,
+//     deterministic;
 //   * OscSection routes JFBK, keeps it out of sync/X-MOD lock, and keeps its
 //     feedback independent of the FeedbackComb.
-// Counts use the same reset detector as the capture analysis.
 // =============================================================================
 #include "doctest.h"
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -28,7 +32,6 @@ namespace {
 
 constexpr float kC3 = 130.8128f;
 constexpr float kC5 = 523.2511f;
-
 // JE-8086 zero-feedback cycles, harmonics h1..h40 (absolute phase), generated
 // from the capture analysis (tools: ana/track.py harmonics(), K=4, hop 4).
 // C3: feedback_grid.wav cell 0 (Harmonics 0, Feedback 0), settled 0.6-0.9 s, f0 130.8132 Hz
@@ -38,37 +41,24 @@ const float kJeFb0C3Im[40] = { -1.276099e-02f, -7.730990e-03f, 1.757461e-02f, -1
 const float kJeFb0C5Re[40] = { 1.176358e-02f, 2.146562e-02f, 2.065666e-02f, 1.796802e-02f, 1.484563e-02f, 1.170078e-02f, 8.628988e-03f, 5.618353e-03f, 2.730364e-03f, 1.096808e-04f, -2.058099e-03f, -3.637509e-03f, -4.593684e-03f, -4.970589e-03f, -4.858307e-03f, -4.337801e-03f, -3.492009e-03f, -2.406956e-03f, -1.200014e-03f, -8.542570e-07f, 1.067192e-03f, 1.915143e-03f, 2.496539e-03f, 2.794056e-03f, 2.812693e-03f, 2.566905e-03f, 2.094472e-03f, 1.451789e-03f, 7.180055e-04f, -2.463517e-05f, -7.024308e-04f, -1.259742e-03f, -1.659663e-03f, -1.877237e-03f, -1.903202e-03f, -1.741614e-03f, -1.419372e-03f, -9.786020e-04f, -4.738907e-04f, 4.108858e-05f };
 const float kJeFb0C5Im[40] = { 7.823023e-02f, 3.301417e-02f, 1.535136e-02f, 5.775911e-03f, -1.651337e-05f, -3.693191e-03f, -6.034325e-03f, -7.374649e-03f, -7.838511e-03f, -7.494362e-03f, -6.485566e-03f, -5.017610e-03f, -3.331519e-03f, -1.621521e-03f, -2.630290e-05f, 1.365541e-03f, 2.481506e-03f, 3.253276e-03f, 3.635486e-03f, 3.619766e-03f, 3.254020e-03f, 2.617185e-03f, 1.806361e-03f, 9.085578e-04f, 4.788516e-06f, -8.306104e-04f, -1.525798e-03f, -2.019084e-03f, -2.275270e-03f, -2.287505e-03f, -2.080951e-03f, -1.695146e-03f, -1.180549e-03f, -5.887412e-04f, 2.284850e-05f, 5.953596e-04f, 1.072901e-03f, 1.412232e-03f, 1.590477e-03f, 1.603162e-03f };
 
+// One oscillator with its own delay line (the owner's job in the engine).
+struct Fbo {
+    std::vector<int16_t> line = std::vector<int16_t>(JpFeedbackOsc::kLineLen, 0);
+    JpFeedbackOsc o;
+    Fbo() { o.attachStorage(line.data()); }
+};
+
 std::vector<float> renderFbo(float hz, float k, float fb, size_t total,
                              float phase0 = 0.0f, const float* fm = nullptr, float oct = 0.0f)
 {
-    JpFeedbackOsc o;
-    o.setFrequency(hz); o.setHarmonics(k); o.setFeedback(fb); o.noteOn(phase0);
+    Fbo f;
+    f.o.setFrequency(hz); f.o.setHarmonics(k); f.o.setFeedback(fb); f.o.noteOn(phase0);
     std::vector<float> v(total);
     for (size_t off = 0; off < total; off += kBlockSize) {
         const size_t c = (total - off < kBlockSize) ? total - off : kBlockSize;
-        o.render(v.data() + off, c, fm ? fm + off : nullptr, oct);
+        f.o.render(v.data() + off, c, fm ? fm + off : nullptr, oct);
     }
     return v;
-}
-
-// Reset steps per cycle — the capture analysis' detector: large negative
-// 2-sample differences (< −40 % of peak-to-peak) at local minima, de-duplicated.
-double resetsPerCycle(const std::vector<float>& v, float hz, double t0, double t1)
-{
-    const size_t a = (size_t)(t0 * (double)kSampleRate), b = (size_t)(t1 * (double)kSampleRate);
-    double mn = 1e9, mx = -1e9;
-    for (size_t i = a; i < b; ++i) { mn = std::fmin(mn, (double)v[i]); mx = std::fmax(mx, (double)v[i]); }
-    const double thr = -0.4 * (mx - mn);
-    auto d = [&](size_t i) { return (double)v[i + 1] - (double)v[i - 1]; };
-    int count = 0; long last = -10;
-    for (size_t i = a + 2; i + 2 < b; ++i) {
-        const double di = d(i);
-        if (di < thr && di <= d(i - 1) && di <= d(i + 1)) {
-            if ((long)i - last > 2) ++count;
-            last = (long)i;
-        }
-    }
-    return (double)count / ((t1 - t0) * (double)hz);
 }
 
 // Harmonics h1..h40 of one 8-cycle Hann window starting at t0 (exact f0 DFT).
@@ -113,50 +103,61 @@ double shiftGainError(const double* cr, const double* ci, const double* mr, cons
     return std::sqrt(std::fmax(best, 0.0) / cc);
 }
 
-std::vector<double> meanCycle(const std::vector<float>& v, float hz, double t0, double t1, int K = 256)
-{
-    const double P = (double)kSampleRate / (double)hz;
-    const int nc = (int)((t1 - t0) * (double)hz) - 1;
-    const double start = std::ceil(t0 * (double)kSampleRate / P) * P;
-    std::vector<double> c(K, 0.0);
-    for (int n = 0; n < nc; ++n)
-        for (int k = 0; k < K; ++k) {
-            const double x = start + (double)n * P + (double)k * P / (double)K;
-            const size_t i = (size_t)x; const double f = x - (double)i;
-            c[k] += ((1.0 - f) * (double)v[i] + f * (double)v[i + 1]) / (double)nc;
-        }
-    return c;
-}
-
-double cycleDifference(const std::vector<double>& a, const std::vector<double>& b)
-{
-    double num = 0.0, den = 1e-12, ma = 0.0, mb = 0.0;
-    for (size_t k = 0; k < a.size(); ++k) { ma += a[k]; mb += b[k]; }
-    ma /= (double)a.size(); mb /= (double)b.size();
-    for (size_t k = 0; k < a.size(); ++k) { num += (a[k] - ma - (b[k] - mb)) * (a[k] - ma - (b[k] - mb)); den += (a[k] - ma) * (a[k] - ma); }
-    return std::sqrt(num / den);
-}
-
 } // namespace
 
-TEST_CASE("JFBK at zero feedback is exactly saw -> 1-pole HPF (tau 1.92 ms); Harmonics inert")
+// Spread of harmonics 1..20 (dB, median over harmonics of the std over time)
+// across 3.0-5.9 s of a held note: ~0 for a settled tone, > 1 dB for phasing.
+double heldMovement(const std::vector<float>& v, float hz)
 {
-    // Independent double-precision reference of the measured JP base.
-    const size_t N = 4000;                         // before float phase rounding drifts edges
-    const auto v = renderFbo(kC3, 0.3f, 0.0f, N, 0.25f);
-    const double tau = 1.92e-3, a = tau / (tau + 1.0 / (double)kSampleRate);
-    double ph = 0.25, hp = 0.0, px = 0.0, worst = 0.0;
-    for (size_t i = 0; i < N; ++i) {
-        ph += (double)kC3 / (double)kSampleRate; if (ph >= 1.0) ph -= 1.0;
-        const double x = (2.0 * ph - 1.0) / 1.4;
-        hp = a * (hp + x - px); px = x;
-        worst = std::fmax(worst, std::fabs(hp - (double)v[i]));
+    const double P = (double)kSampleRate / (double)hz;
+    std::vector<std::vector<double>> lv;
+    for (double t = 3.0; t < 5.9; t += 0.1) {
+        double re[40], im[40];
+        harmonics(v, hz, t, re, im);
+        std::vector<double> row;
+        for (int h = 0; h < 20; ++h) row.push_back(20.0 * std::log10(std::hypot(re[h], im[h]) + 1e-12));
+        lv.push_back(row);
     }
-    CHECK(worst < 1e-4);
+    std::vector<double> sd;
+    for (int h = 0; h < 20; ++h) {
+        double m = 0.0, q = 0.0;
+        for (auto& r : lv) m += r[(size_t)h];
+        m /= (double)lv.size();
+        for (auto& r : lv) q += (r[(size_t)h] - m) * (r[(size_t)h] - m);
+        sd.push_back(std::sqrt(q / (double)lv.size()));
+    }
+    std::sort(sd.begin(), sd.end());
+    (void)P;
+    return 0.5 * (sd[9] + sd[10]);
+}
 
-    // Harmonics does nothing at zero feedback (JE: 5x5 and grid FB-0 rows identical).
-    const auto w = renderFbo(kC3, 0.9f, 0.0f, N, 0.25f);
-    for (size_t i = 0; i < N; ++i) REQUIRE(v[i] == w[i]);
+TEST_CASE("JFBK A4: held C3 phases at Harmonics 127 / Feedback 64 and settles at Harmonics 64, as the JP")
+{
+    // JE-8086 (own oscillator, 6 s notes): H127 FB64 3.82 dB, H64 FB64 0.04 dB.
+    const size_t N = (size_t)(6.0f * kSampleRate);
+    const double moving  = heldMovement(renderFbo(kC3, 1.0f, 64.0f / 127.0f, N), kC3);
+    const double settled = heldMovement(renderFbo(kC3, 64.0f / 127.0f, 64.0f / 127.0f, N), kC3);
+    INFO("H127 FB64 movement ", moving, " dB, H64 FB64 movement ", settled, " dB");
+    CHECK(moving > 1.0);
+    CHECK(settled < 0.3);
+}
+
+TEST_CASE("JFBK A4: Harmonics nearly inert at zero feedback; no storage renders silence")
+{
+    // The JP's FEEDBACK 0 target is one LSB below zero, so the Harmonics tap
+    // leaks in at about 1/128: audible as nothing, but not bit-identical.
+    const size_t N = 48000;
+    const auto v = renderFbo(kC3, 0.3f, 0.0f, N);
+    const auto w = renderFbo(kC3, 0.9f, 0.0f, N);
+    double e = 0.0, d = 0.0;
+    for (size_t i = 24000; i < N; ++i) { e += (double)v[i] * (double)v[i]; d += ((double)v[i] - (double)w[i]) * ((double)v[i] - (double)w[i]); }
+    INFO("difference ", 10.0 * std::log10(d / e + 1e-30), " dB");
+    CHECK(10.0 * std::log10(d / e + 1e-30) < -30.0);
+
+    JpFeedbackOsc bare; bare.setFrequency(kC3); bare.setFeedback(1.0f); bare.noteOn(0.0f);
+    float out[kBlockSize];
+    bare.render(out, kBlockSize, nullptr, 0.0f);
+    for (float x : out) REQUIRE(x == 0.0f);
 }
 
 TEST_CASE("JFBK zero feedback matches the JE-8086 capture at C3 and C5")
@@ -174,97 +175,46 @@ TEST_CASE("JFBK zero feedback matches the JE-8086 capture at C3 and C5")
     }
 }
 
-TEST_CASE("JFBK block counts match the JE-8086 fresh-note grids at anchor cells")
+TEST_CASE("JFBK: fundamental and level follow the JE with feedback (scene 20)")
 {
-    // (Hz, Harmonics byte, Feedback byte, JE blocks/cycle settled 0.6-0.9 s)
-    struct { float hz; int h; int fb; double je; } cells[] = {
-        { kC3, 64,  96,  4.1 }, { kC3, 16, 127, 15.9 }, { kC3, 32,  80,  8.0 },
-        { kC3,  0,  32,  2.0 }, { kC3, 64, 127,  4.0 }, { kC3, 96,  64,  8.0 },
-        { kC5, 64,  96,  4.0 }, { kC5, 32,  96,  8.0 }, { kC5, 16, 127,  8.6 },
-        { kC5,  0,  64,  2.0 } };
+    // JE-8086 scene 20 "JFBK RECAP" (2026-12-04), fresh 2 s notes, settled
+    // 1.2-1.9 s.  f0 = fundamental in dB relative to the strongest of
+    // harmonics 1..32; lvl = rms change in dB against the same pitch at
+    // feedback 0.  v0 (saw crossfaded out) put the fundamental 20-50 dB down
+    // and ran 3-8 dB loud; every cell here fails on v0.
+    const float kC2 = 65.40639f;
+    struct { float hz; int h; int fb; double f0; double lvl; } cells[] = {
+        { kC3,  16,  80, -16.0, 5.0 }, { kC3,  32,  80, -14.7, 5.4 },
+        { kC3,  16, 127, -21.2, 6.0 }, { kC3, 127, 127,  -6.2, 6.3 },
+        { kC5,  64,  64, -10.2, 3.2 }, { kC5,  32,  80, -11.6, 3.5 },
+        { kC5, 127,  80,   0.0, 5.2 }, { kC2,  16,  80, -15.8, 7.0 } };
+    const size_t N = (size_t)(2.0f * kSampleRate);
+    auto rms = [](const std::vector<float>& v, size_t a, size_t b) {
+        double e = 0.0; for (size_t i = a; i < b; ++i) e += (double)v[i] * (double)v[i];
+        return std::sqrt(e / (double)(b - a)); };
+    const size_t a = (size_t)(1.2 * (double)kSampleRate), b = (size_t)(1.9 * (double)kSampleRate);
     for (auto c : cells) {
-        const auto v = renderFbo(c.hz, (float)c.h / 127.0f, (float)c.fb / 127.0f, (size_t)kSampleRate);
-        const double n = resetsPerCycle(v, c.hz, 0.6, 0.9);
-        INFO("f0 ", c.hz, " H ", c.h, " FB ", c.fb, " model ", n, " JE ", c.je);
-        CHECK(std::fabs(std::log2(n / c.je)) < 0.35);   // within a third of an octave
-    }
-}
-
-TEST_CASE("JFBK pitch law (D3a): nearest anchor map, no blending, no extrapolation")
-{
-    // Law level: below F#4 (370 Hz) the C3 map, at/above it the C5 map —
-    // so C2 and C4 use EXACTLY the C3 count and C6 exactly the C5 count.
-    // Cells chosen where the two maps differ, so a blend would be caught.
-    const float kC2 = 65.40639f, kC4 = 261.6256f, kC6 = 1046.502f;
-    struct { int h; int fb; } cells[] = { { 32, 48 }, { 96, 48 }, { 16, 127 }, { 32, 127 } };
-    for (auto c : cells) {
-        auto blocksAt = [&](float hz) {
-            JpFeedbackOsc o;
-            o.setFrequency(hz); o.setHarmonics((float)c.h / 127.0f); o.setFeedback((float)c.fb / 127.0f);
-            float tmp[16]; o.render(tmp, 16, nullptr, 0.0f);      // law updates on the first render
-            return o.blocksPerCycle();
-        };
-        const float n3 = blocksAt(kC3), n5 = blocksAt(kC5);
-        INFO("H ", c.h, " FB ", c.fb, " C3 ", n3, " C5 ", n5);
-        CHECK(n3 != doctest::Approx(n5).epsilon(0.05));           // the maps really differ here
-        CHECK(blocksAt(kC2)     == doctest::Approx(n3));
-        CHECK(blocksAt(kC4)     == doctest::Approx(n3));
-        CHECK(blocksAt(369.0f)  == doctest::Approx(n3));          // just below the split
-        CHECK(blocksAt(371.0f)  == doctest::Approx(n5));          // just above
-        CHECK(blocksAt(kC6)     == doctest::Approx(n5));
-    }
-
-    // Audio level, against the JE-8086 pitch-spread capture (spread_key36 /
-    // key60, settled at 1.5 s).  These cells were misses under v0's log-pitch
-    // interpolation/extrapolation (v0 gave 21.9, 22.7, 6.0, 3.0, 11.3).
-    struct { float hz; int h; int fb; double je; } je[] = {
-        { kC2, 16, 127, 16.0 }, { kC2, 32, 127, 16.1 },
-        { kC4, 32,  48,  8.0 }, { kC4, 96,  48,  6.8 }, { kC4, 32, 127, 16.0 } };
-    for (auto c : je) {
-        const auto v = renderFbo(c.hz, (float)c.h / 127.0f, (float)c.fb / 127.0f, (size_t)kSampleRate);
-        const double n = resetsPerCycle(v, c.hz, 0.5, 0.9);
-        INFO("f0 ", c.hz, " H ", c.h, " FB ", c.fb, " model ", n, " JE ", c.je);
-        CHECK(std::fabs(std::log2(n / c.je)) < 0.35);             // within a third of an octave
-    }
-}
-
-TEST_CASE("JFBK: locked cells hold their shape, wander cells rearrange (JP behaviour)")
-{
-    // JE shape change between 0.6-0.7 s and 1.2-1.3 s of a held C3 note:
-    // H64/FB96 0.09 (locked); H64/FB127 0.92 and H16/FB127 0.90 (the block
-    // COUNT holds but the layout keeps rearranging).  Model calibrated to that.
-    const size_t N = (size_t)(1.5f * kSampleRate);
-    const auto lock = renderFbo(kC3, 64.0f / 127.0f,  96.0f / 127.0f, N);
-    const double dLock = cycleDifference(meanCycle(lock, kC3, 0.6, 0.7), meanCycle(lock, kC3, 1.2, 1.3));
-    INFO("lock ", dLock);
-    CHECK(dLock < 0.10);
-    struct { int h; double blocks; } wanderCells[] = { { 64, 4.0 }, { 16, 15.9 } };
-    // The wander is random (seeded per voice), so judge it as a player hears
-    // it across notes: mean over 8 seeds (the calibration target is a median
-    // across cells; a single realisation can sit well below it).
-    for (auto c : wanderCells) {
-        double dSum = 0.0;
-        for (uint32_t seed = 1; seed <= 8; ++seed) {
-            JpFeedbackOsc o;
-            o.seedNoise(seed * 2654435761u);
-            o.setFrequency(kC3); o.setHarmonics((float)c.h / 127.0f); o.setFeedback(1.0f); o.noteOn(0.0f);
-            std::vector<float> v(N);
-            for (size_t off = 0; off < N; off += kBlockSize)
-                o.render(v.data() + off, (N - off < kBlockSize) ? N - off : kBlockSize, nullptr, 0.0f);
-            dSum += cycleDifference(meanCycle(v, kC3, 0.6, 0.7), meanCycle(v, kC3, 1.2, 1.3));
-            const double n = resetsPerCycle(v, kC3, 1.2, 1.4);
-            INFO("H ", c.h, " seed ", seed, " blocks ", n);
-            CHECK(std::fabs(std::log2(n / c.blocks)) < 0.35);  // count holds while wandering
-        }
-        INFO("H ", c.h, " mean wander ", dSum / 8.0);
-        CHECK(dSum / 8.0 > 0.40);                              // JE: 0.92 / 0.90
+        const auto v  = renderFbo(c.hz, (float)c.h / 127.0f, (float)c.fb / 127.0f, N);
+        const auto v0 = renderFbo(c.hz, 0.0f, 0.0f, N);
+        double re[40], im[40], best = 0.0;
+        harmonics(v, c.hz, 1.2, re, im);
+        for (int h = 0; h < 32; ++h) best = std::fmax(best, std::hypot(re[h], im[h]));
+        const double f0 = 20.0 * std::log10(std::hypot(re[0], im[0]) / best + 1e-12);
+        const double lvl = 20.0 * std::log10(rms(v, a, b) / rms(v0, a, b));
+        INFO("f0 ", c.hz, " H ", c.h, " FB ", c.fb, " fund ", f0, " dB (JE ", c.f0, ")  level ", lvl, " dB (JE ", c.lvl, ")");
+        // H127 FB127 sits in the JP's phasing regime (its harmonics move by
+        // ~4-5 dB from moment to moment, in the JE as here), so a single
+        // window's fundamental is only repeatable to about ±8 dB there.
+        const bool phasing = (c.h == 127 && c.fb == 127);
+        CHECK(std::fabs(f0 - c.f0) < (phasing ? 8.0 : 6.0));
+        CHECK(std::fabs(lvl - c.lvl) < 1.0);
     }
 }
 
 TEST_CASE("JFBK abuse: parameter and FM thrash stays finite, bounded, deterministic")
 {
     auto run = [](uint32_t seed) {
-        JpFeedbackOsc o; uint32_t rng = seed; float out[kBlockSize]; float fm[kBlockSize];
+        Fbo f; JpFeedbackOsc& o = f.o; uint32_t rng = seed; float out[kBlockSize]; float fm[kBlockSize];
         std::vector<float> all;
         for (int b = 0; b < 1500; ++b) {
             rng = rng * 1664525u + 1013904223u;
@@ -284,7 +234,10 @@ TEST_CASE("JFBK abuse: parameter and FM thrash stays finite, bounded, determinis
 TEST_CASE("OscSection: JFBK routes, ignores sync/X-MOD lock, feedback independent of the comb")
 {
     auto render = [](float jfbk, float comb, bool sync, float xmod) {
-        OscSection s; s.noteOn(kC3, 11);
+        static std::vector<int16_t> lines(2 * JpFeedbackOsc::kLineLen);
+        OscSection s;
+        s.attachJfbkStorage(0, lines.data()); s.attachJfbkStorage(1, lines.data() + JpFeedbackOsc::kLineLen);
+        s.noteOn(kC3, 11);
         s.setMixOsc2(0.0f);
         s.setWave(0, (int)Wave::JpFeedback);
         s.setShapeDc(0, 2.0f * (64.0f / 127.0f) - 1.0f);    // Harmonics 64

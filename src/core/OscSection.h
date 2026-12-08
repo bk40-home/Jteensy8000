@@ -123,6 +123,9 @@ public:
     // One kDelaySamples slice of the platform's comb pool per unit —
     // see FeedbackComb::attachStorage for the DTCM/OCRAM rationale.
     void attachCombStorage(int unit, float* line);
+    // One JpFeedbackOsc::kLineLen slice per unit: the JFBK loop's delay line
+    // (int16 codes), handed out by SynthCore::attachJfbkPool().
+    void attachJfbkStorage(int unit, int16_t* line);
     void setRingMix(int unit, float v01);              // gains SUM (see note)
     void setArbTable(int unit, const int16_t* data, uint16_t len);
 

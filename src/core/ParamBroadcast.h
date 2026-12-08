@@ -112,12 +112,20 @@ public:
     static constexpr uint16_t kArpStatusAddr = 0x3FFE;  // reserved, never a ParamID
     void sendArpStatusIfChanged(uint16_t status14);
 
+    // BASS status, a third reserved address (seq-pages proposal S3a, Kris 3 Dec
+    // 2026): the bass line's playhead for the editors' BASS grid.  Layout
+    // (SynthCore::bassStatusWord):
+    //
+    //     [13..6] reserved 0   [5..1] bassStep:5   [0] bassRunning:1
+    static constexpr uint16_t kBassStatusAddr = 0x3FFD;  // reserved, never a ParamID
+    void sendBassStatusIfChanged(uint16_t status14);
+
     // Heartbeat support: forget the last-sent words so the next
     // send*IfChanged() transmits even if nothing changed. The caller owns the
     // clock (core stays platform-free); main.cpp ticks this once a second so
     // the controller's LINK indicator means "wire alive", not merely
     // "something changed lately".
-    void invalidateStatus() { _lastStatus = 0xFFFF; _lastArpStatus = 0xFFFF; }
+    void invalidateStatus() { _lastStatus = 0xFFFF; _lastArpStatus = 0xFFFF; _lastBassStatus = 0xFFFF; }
 
     // Diagnostics for the 1 Hz status line.
     uint32_t sentCount() const { return _sent; }
@@ -139,6 +147,7 @@ private:
 
     uint16_t  _lastStatus    = 0xFFFF;  // impossible value -> first word always sends
     uint16_t  _lastArpStatus = 0xFFFF;
+    uint16_t  _lastBassStatus = 0xFFFF;
 
     // kCount == "no resync in progress"; otherwise the next index to emit.
     size_t    _resyncCursor = ParameterStore::kCount;

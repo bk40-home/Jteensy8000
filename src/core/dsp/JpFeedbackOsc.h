@@ -1,50 +1,67 @@
 // =============================================================================
-// JpFeedbackOsc.h — JP-8000 "FEEDBACK OSC", JP-flavoured (wave "JFBK")
+// JpFeedbackOsc.h — JP-8000 "FEEDBACK OSC" (wave "JFBK"), the JP's own loop,
+//                   in the JP's own arithmetic and at the JP's own rate
 // =============================================================================
 //
 // ROLE
 //   A separate oscillator class (owned per unit by OscSection, like
-//   SupersawOsc) that recreates the JP-8000 OSC1 FEEDBACK OSC from JE-8086
-//   measurements.  Controls follow the JP: Ctrl1 = HARMONICS (osc<n>.shape_dc,
-//   the shared SHAPE route), Ctrl2 = FEEDBACK AMOUNT (osc<n>.jfbk_feedback).
-//   The existing FeedbackComb is a different effect and is untouched.
+//   SupersawOsc) that recreates the JP-8000 OSC1 FEEDBACK OSC.  Controls follow
+//   the JP: Ctrl1 = HARMONICS (osc<n>.shape_dc, the shared SHAPE route),
+//   Ctrl2 = FEEDBACK AMOUNT (osc<n>.jfbk_feedback).  The FeedbackComb is a
+//   different effect and is untouched.
 //
-// WHAT IS EXACT, WHAT IS "JP-FLAVOURED" (sign-off option 1, 2026-10-23)
-//   * EXACT: at zero feedback the JP wave is a plain saw through a 1-pole
-//     high-pass with a FIXED time constant (1.92 ms, corner ≈ 83 Hz), measured
-//     identical at C3, C5 and C7.  That is reproduced sample-for-sample.
-//   * CHARACTER: with feedback the JP grows an inner two-level "block"
-//     oscillation whose blocks-per-cycle depends on Harmonics, Feedback and
-//     pitch; it hard-locks in some settings, drifts slowly in others, and is
-//     unsettled in a few.  No closed form was found (three loop models were
-//     rejected against the captures — see project doc osc-shapes/jp-feedback-
-//     osc-findings), so this class drives an inner oscillator from MEASURED
-//     maps: the block count at C3 and C5 (fresh-note grids; the nearest of
-//     the two by pitch, split at F#4 — D3a), plus a per-cell lock strength
-//     and chaos amount.  It matches the
-//     JE's block counts in 72/72 C3 and 68/72 C5 grid cells and its wander-vs-
-//     locked behaviour in 72/72 C3 cells; the block LAYOUT
-//     inside a cycle is not reproduced (the JP spaces its blocks unevenly).
-//     Constants are the starting point for the by-ear tuning pass (design
-//     doc osc-shapes/jfbk-design-proposal-2026-10-23).
+// PROVENANCE
+//   A1/A2 (2026-12-07): the JP builds this oscillator as a short feedback delay
+//   loop driven by a saw (traced in the JE-8086 running the JP firmware).
+//   A4 (2026-12-08): the loop sits on a knife-edge — whether a held note
+//   settles or keeps phasing depends on the exact arithmetic.  The JP does it
+//   in 24-bit integers that round DOWN at every step, at 88.2 kHz, and its
+//   control glides stop short when approached from below.  A float loop at
+//   48 kHz landed in the wrong state at some settings (e.g. Harmonics 127,
+//   Feedback 64, C3: the JP keeps phasing, the float loop locked still).  This
+//   version reproduces the JP arithmetic exactly (bit-for-bit against the
+//   trace over 12 000 samples) and runs the loop at 88.2 kHz, then resamples
+//   to kSampleRate.  Project docs: osc-shapes/jfbk-A1-algorithm-2026-12-07,
+//   jfbk-A4-exact-2026-12-08.
 //
-// SIGNAL FLOW (per sample)
-//     master  φ += inc                                  (naive saw — the JP
-//                                                         aliases here too)
-//     on each master wrap: ψ is pulled toward a whole inner cycle by `pull`
-//                          (1 = hard lock) and nudged by a leaky random walk
-//                          `wander` in the cells where the JE pattern keeps
-//                          rearranging (block count held, layout wandering)
-//     inner   ψ += N · inc · (1 + chaos · y[n−1])       (two-level blocks)
-//     mix     v = (1 − m) · kSawLevel · saw(φ) + m · block(ψ)
-//     out     y = HPF_1pole(v),  τ = 1.92 ms             (exact, fixed in time)
+// SIGNAL FLOW (per LOOP sample at 88.2 kHz; Q23 integers, ±1.0 = ±2^23;
+//              ">>" is an arithmetic shift, i.e. rounds down; sat() clips to
+//              24 bits; P = one period in loop samples)
 //
-// CPU DISCIPLINE
-//   All law work (a handful of bilinear table reads, one exp2f) runs ONCE
-//   per actual change of pitch / Harmonics / Feedback (dirty flag), never per
-//   sample.  Per sample: two phase accumulators, one compare, one 1-pole and a
-//   handful of multiply-adds — cheaper than SupersawOsc's seven voices.  No
-//   delay line, no wavetable.
+//   t1 = line[P]                       tap 1: one period back
+//   t2 = line[P · (0.5 + h)]           tap 2: HARMONICS (h = H/254, 0 … ½),
+//                                      ½ … 1 period back
+//        (both: 7-bit linear interpolation, weights sum to 127/128 as on the JP)
+//   b1 = sat(2·t1),  b2 = sat(2·t2)
+//   s  = sat(70/128·x + 40/128·b1 + g·b2)        g = 51/64 · fb (14-bit)
+//   u  = sat(0.998·s + I);  I −= u/256           in-loop DC servo
+//   w  = 42/64 · u  → line (14-bit compressed, as the JP's delay RAM)
+//   out = 23/64 · w
+//
+//   Control glides, all inside the loop and all rounding down:
+//     P   += (P_target − P) >> 7               per sample (≈ 1.5 ms)
+//     h   += ((h_target − h) >> 7) · 8 >> 7    per sample (≈ 23 ms)
+//     fb  += ((fb_target − fb) >> 7) · 8 >> 7
+//   Rounding down means a glide approached from BELOW stops just short of its
+//   target (P by ~0.25 sample, h by ~2.4e-4).  Those tiny offsets are what keep
+//   the JP phasing at some settings; they are reproduced on purpose.
+//
+//   The saw, servo, line and glides free-run across notes, as on the JP (a new
+//   note only changes the targets and the saw rate).
+//
+// RATE CONVERSION
+//   Loop at 88.2 kHz → kSampleRate by a 32-tap, 64-phase windowed-sinc
+//   interpolator (flat to 18 kHz −0.13 dB, ≥ 54 dB down above 28 kHz).
+//
+// STORAGE
+//   One delay line per unit: kLineLen int16 codes (8 KB), supplied by the
+//   owner (SynthCore::attachJfbkPool).  Tracks pitch exactly down to
+//   88200 / (kLineLen − 2) ≈ 21.5 Hz.  Without storage the class is silent.
+//
+// COST (per OUTPUT sample per unit, at 48 kHz): ≈ 1.84 loop steps (each 2
+//   interpolated reads, 1 write, ~14 integer multiply-adds, 5 clips, 3 glide
+//   steps) + 32 float MACs for the rate conversion.  No tables at run time
+//   other than the interpolator; exp2 only under FM, as before.
 //
 // © 2026 Kris Bishop — MIT licensed.
 // =============================================================================
@@ -59,56 +76,52 @@ namespace JT {
 
 class JpFeedbackOsc {
 public:
-    // --- control plane (block boundaries; all dirty-checked) ---
-    void setFrequency(float hz);      // also selects the C3 or C5 count map
+    // Delay-line length per unit, in int16 codes (power of two: index by mask).
+    // PUBLIC so the storage owner can size the pool.
+    static constexpr size_t kLineLen = 4096;
+
+    // Attach the owner's line (kLineLen codes).  Clears it.
+    void attachStorage(int16_t* line);
+
+    void setFrequency(float hz);      // base pitch (FM is applied per sample)
     void setHarmonics(float k01);     // JP Ctrl1, 0..1 (OscSection's SHAPE value)
     void setFeedback(float fb01);     // JP Ctrl2, 0..1 (osc<n>.jfbk_feedback)
 
-    // Note trigger: master phase from the caller's per-voice randomisation
-    // (same value OscCore receives), inner phase aligned to it, HPF and the
-    // chaos feedback cleared — every note starts fresh, as on the JP.
-    void noteOn(float phase01);
-    // Wander randomness: seeded per voice by OscSection (like SupersawOsc) so
-    // voices decorrelate yet renders and tests stay deterministic.
-    void seedNoise(uint32_t seed) { _rng = seed | 1u; }
+    // New note.  The JP's loop free-runs: nothing is reset here (the start
+    // phase is ignored on purpose); the new pitch arrives via setFrequency().
+    void noteOn(float /*phase01*/) {}
 
-    // --- audio plane ---
-    // WRITES one block (replaces).  fmBuf optional (nullptr = off): ±1-ish
-    // modulator, pitch × 2^(fm × fmOctaves) — the same exponential FM contract
-    // as SupersawOsc (pitch envelope, JtXmod).  Both phases follow it, so the
-    // block count per cycle is preserved under pitch modulation.
+    // Kept for OscSection's per-voice seeding call; the loop has no random part.
+    void seedNoise(uint32_t) {}
+
     void render(float* out, size_t n, const float* fmBuf, float fmOctaves);
 
-    // Test/diagnostic access to the current law (no audio effect).
-    float blocksPerCycle() const { return _blocks; }
-    float lockPull() const       { return _pull; }
-
 private:
-    void updateLaw();                 // N, pull, chaos, wander, mix from the tables
-    float nextNoise();                // xorshift32, −1..1
+    void    loopStep(int32_t inc);    // one 88.2 kHz loop sample → _hist
 
-    // parameters (dirty-checked)
-    float _freq     = 440.0f;
-    float _harm     = 0.0f;
-    float _fb       = 0.0f;
-    bool  _lawDirty = true;
+    int16_t* _line   = nullptr;       // owner's delay line (packed codes)
+    uint32_t _pos    = 0;             // write position (counts DOWN, as the JP)
 
-    // derived per-change law
-    float _inc      = 440.0f / kSampleRate;   // master increment
-    float _blocks   = 1.0f;                   // inner cycles per master cycle
-    float _innerInc = 440.0f / kSampleRate;   // _blocks × _inc, Nyquist-guarded
-    float _pull     = 1.0f;
-    float _chaos    = 0.0f;
-    float _mix      = 0.0f;                   // 0 = pure saw, 1 = pure blocks
-    float _wander   = 0.0f;                   // random-walk step per master wrap
+    // JP loop state (Q23 unless noted).
+    int32_t _per     = -127;          // period glide, 1/512 sample (JP idle value)
+    int32_t _h       = 0;             // Harmonics glide
+    int32_t _g       = 0;             // Feedback glide
+    int32_t _x       = 0;             // saw, 24-bit wrap
+    int32_t _servo   = 0;             // I
 
-    // state
-    float _phase    = 0.0f;           // master φ, 0..1
-    float _inner    = 0.0f;           // inner ψ, 0..1
-    float _hpPrevIn = 0.0f;
-    float _hpOut    = 0.0f;
-    float _walk     = 0.0f;           // accumulated wander offset (leaky)
-    uint32_t _rng   = 0x2545F491u;
+    // Targets (set from the control plane).
+    int32_t _perTgt  = 0;
+    int32_t _hTgt    = 0;
+    int32_t _gTgt    = 0;
+    float   _incBase = 0.0f;          // saw step in Q23 per loop sample (float)
+    float   _baseHz  = 440.0f;
+
+    // Rate conversion 88.2 kHz → kSampleRate.
+    static constexpr uint32_t kHist = 64;   // loop-sample history (power of two)
+    float    _hist[kHist] = {};
+    uint32_t _produced = 0;           // loop samples produced (wraps)
+    uint32_t _ti       = 0;           // output time, integer loop index
+    float    _tf       = 0.0f;        // output time, fraction
 };
 
 } // namespace JT

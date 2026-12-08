@@ -162,6 +162,14 @@ public:
     static constexpr size_t kCombPoolFloats =
         2u * VoiceAllocator::kMaxVoices * FeedbackComb::kDelaySamples;
 
+    // JFBK delay lines the OWNER must provide (A4, 2026-12-08): 2 units x 8
+    // voices x JpFeedbackOsc::kLineLen int16 codes = 128 KB.  On Teensy declare
+    // it DMAMEM (OCRAM) like the comb pool; on the host any array works.  Hand
+    // it over with attachJfbkPool() before audio starts.  No pool = JFBK silent.
+    static constexpr size_t kJfbkPoolWords =
+        2u * VoiceAllocator::kMaxVoices * JpFeedbackOsc::kLineLen;
+    void attachJfbkPool(int16_t* pool);
+
     // Global-reverb delay memory the OWNER must provide (Phase 5).  ~39707
     // floats ≈ 155 KB — declare it EXTMEM (PSRAM) on Teensy, heap on host.
     // A null pool leaves every reverb algorithm inert.  See ReverbRack.h.
@@ -294,8 +302,9 @@ public:
     //
     //     [13..6] reserved 0   [5..1] bassStep:5   [0] bassRunning:1
     //
-    // Not broadcast on the wire yet (bass-seq grid decision 7b): the JUCE
-    // plugin reads it straight from its embedded engine in Sound mode.  Same
+    // Broadcast on NRPN 0x3FFD (ParamBroadcast::kBassStatusAddr; seq-pages
+    // proposal S3a, 3 Dec 2026); in Sound mode the plugin reads it from its
+    // embedded engine.  Same
     // layer rule as the arp word: the first layer whose bass line is running,
     // else layer A.  Pure read of ISR-mutated state — telemetry semantics.
     uint16_t bassStatusWord() const {

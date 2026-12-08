@@ -112,6 +112,13 @@ void ParamBroadcast::sendArpStatusIfChanged(uint16_t status14)
     emitReserved(kArpStatusAddr, status14);
 }
 
+void ParamBroadcast::sendBassStatusIfChanged(uint16_t status14)
+{
+    if (status14 == _lastBassStatus) return;  // idle cost: one compare
+    _lastBassStatus = status14;
+    emitReserved(kBassStatusAddr, status14);
+}
+
 JT_COLD void ParamBroadcast::drain()
 {
     size_t budget = kMaxPerPass;

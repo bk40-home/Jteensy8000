@@ -156,6 +156,9 @@ static JT::ParameterStore      gStore;
 // once-per-sample access is the ideal cached-RAM2 pattern, and DTCM is
 // the scarce resource (see JT_COLD in AudioConfig.h for the memory model).
 DMAMEM static float            gCombPool[JT::SynthCore::kCombPoolFloats];
+// JFBK delay lines (128 KB, int16 codes): OCRAM via DMAMEM, same reasoning —
+// each loop reads two nearby taps and writes one word per 88.2 kHz step.
+DMAMEM static int16_t          gJfbkPool[JT::SynthCore::kJfbkPoolWords];
 // ---- PSRAM: ONE region, carved by PsramArena ------------------------------
 // Every PSRAM consumer used to declare its own EXTMEM array here.  That does
 // not scale past two: each pool is resident whether or not its feature is on,
@@ -677,6 +680,9 @@ void setup()
     // underneath a running USB host stack breaks enumeration.
     JT::gIsrStack.install();
 
+    // JFBK oscillator delay lines (DMAMEM pool above).  Before audio starts.
+    gSynth.core().attachJfbkPool(gJfbkPool);
+
     Serial.begin(115200);
 
 #if defined(JT_BACKEND_PCM5102)
@@ -1036,6 +1042,7 @@ void loop()
     // the sequencer was stopped. Same change-only + 1 s heartbeat rules:
     // invalidateStatus() above clears both words together.
     gBroadcast.sendArpStatusIfChanged(gSynth.core().arpStatusWord());
+    gBroadcast.sendBassStatusIfChanged(gSynth.core().bassStatusWord());   // seq pages S3a: the BASS playhead
 
     // 1 Hz status line — everything the bring-up guide asks you to watch.
     static uint32_t lastStatus = 0;

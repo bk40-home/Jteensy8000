@@ -57,8 +57,18 @@ SynthCore::SynthCore(ParameterStore& store, float* combPool,
             for (int u = 0; u < 2; ++u)
                 _voices[v].oscSection().attachCombStorage(
                     u, combPool + ((v * 2u) + (size_t)u)
-                                * FeedbackComb::kDelaySamples);
-    }
+                                * FeedbackComb::kDelaySamples);    }
+}
+
+// Slice the owner's JFBK pool across the 16 oscillator units (voice-major).
+// Called once, before audio starts (see SynthCore.h kJfbkPoolWords).
+JT_COLD void SynthCore::attachJfbkPool(int16_t* pool)
+{
+    for (size_t v = 0; v < VoiceAllocator::kMaxVoices; ++v)
+        for (int u = 0; u < 2; ++u)
+            _voices[v].oscSection().attachJfbkStorage(
+                u, pool == nullptr ? nullptr
+                                   : pool + ((v * 2u) + (size_t)u) * JpFeedbackOsc::kLineLen);
 }
 
 JT_COLD void SynthCore::disableExtmemPools()
